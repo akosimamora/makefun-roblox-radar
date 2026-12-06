@@ -31,6 +31,13 @@
 //   6. Games that are flat at the snapshot and only start rising inside the
 //      30 days after it carry no signal and are accepted as noise; likewise
 //      day-1 launches with a single day of history are not picked.
+//   7. New launches (3-6 days of history) are judged on their own path:
+//      slope >= 0.07/day, favorites share >= 0.08, session >= 15 minutes,
+//      projection over the bar, and no deceleration (trend >= 1.0 when a
+//      comparison window exists). The trend ceiling does not apply to
+//      them: against pre-release zeros, a trend above 3.0 means the launch
+//      is still accelerating, not spiking. No new launch is ever picked in
+//      a dead week.
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
@@ -181,7 +188,14 @@ function rankGames(games: Game[]): string[] {
       if (f.n < NL_MIN_N || f.slope < NL_MIN_SLOPE) continue;
       if (g.favorites / Math.max(1, g.visits) < NL_MIN_FAV) continue;
       if (g.avg_session_min < NL_MIN_SESS) continue;
-      if (prevMean > 0 && (trend < MIN_TREND || trend > MAX_TREND)) continue;
+      // Only the trend floor applies to a new launch: trend compares the
+      // last 3 days against a window that holds pre-release zeros, so a
+      // value above 3.0 here just means "still accelerating from launch"
+      // -- the shape of the breakout launches in the practice weeks
+      // (trends 4.4-7.8) -- not the one-day spike the cap rejects in
+      // established games. A launch that is already decelerating
+      // (trend < 1.0) is still rejected.
+      if (prevMean > 0 && trend < MIN_TREND) continue;
       const proj = project30(g, f, cap);
       if (proj >= bar) scored.push([g.id, proj]);
       continue;
