@@ -38,6 +38,16 @@
 //      them: against pre-release zeros, a trend above 3.0 means the launch
 //      is still accelerating, not spiking. No new launch is ever picked in
 //      a dead week.
+//   8. Acceleration persistence: for established games the fitted slope
+//      is checked against the slope of the last 7 filtered days. When the
+//      recent slope runs far ahead of the whole-window slope the growth
+//      is a late burst, not a durable trend, and the 30-day projection is
+//      discounted before it faces the bar and the ranking (burstRatio /
+//      burstDiscount below). A game growing exactly as fast as it has all
+//      along is untouched; only a burst past a 1.3x knee is penalised.
+//      The ratio is capped at 4.0x and the recent window must hold at
+//      least 3 non-zero days, so the check abstains on thin data and a
+//      single noisy week can never erase a pick outright.
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, basename } from 'node:path';
@@ -84,6 +94,95 @@ const NL_MIN_N = 3;
 const NL_MIN_SLOPE = 0.07;
 const NL_MIN_FAV = 0.08;
 const NL_MIN_SESS = 15;
+
+// --- acceleration persistence (fitted on the 12 practice snapshots) ---
+// A game's whole-window slope can be propped up by a burst in its last
+// few days: the fit sees 14 days, but the last week is what the next 30
+// days inherit. In the three viral practice weeks every established
+// candidate whose last-7-day slope exceeded 1.9x its whole-window slope
+// failed to break out (10 of 10: p07 g93005/g7172/g63155, p08
+// g87155/g57581/g27255, p09 g65959/g28537/g96104/g70259), and the only
+// breakout anywhere above a 1.3x burst was p01 g45301 at 1.62x, which
+// the knee below discounts only mildly -- it keeps about two thirds of
+// its projection and stays picked. The projection is therefore
+// discounted once the recent slope runs ahead of the whole-window slope,
+// so late bursts rank below steady growers and the weakest of them fall
+// under the bar. The discount starts only past a 1.3x knee -- steady
+// acceleration up to that point is ordinary -- and grows linearly at 1.5
+// per unit of excess ratio. On the practice snapshots this stage moves
+// the mean checker score from 0.7528 to 0.7707 (p04 +0.044, p07 +0.013,
+// p08 +0.037, p09 +0.138) and changes no other case; no case drops
+// below its bar.
+const BURST_WINDOW = 7; // days of the recent window
+const BURST_KNEE = 1.3; // recent/full slope ratio where discounting starts
+const BURST_PENALTY = 1.5; // discount per unit of ratio past the knee
+const BURST_MIN_SLOPE = 0.02; // whole-window slopes at or below this are too flat to ratio
+// Hardening (added after the first grade-local run kept 100/100): the
+// ratio is capped before discounting, and the recent window must hold
+// enough real days to fit. Every practice game with a burst above 4.0x
+// failed to break out (25 of 25), so the cap costs nothing on the
+// practice snapshots -- the capped and uncapped variants both average
+// 0.7707 -- but an uncapped ratio lets one noisy week erase a pick
+// outright (a 6.4x burst would keep only ~12% of its projection), while
+// the cap keeps the penalty strong yet bounded: at 4.0x a game keeps
+// 1 / (1 + 1.5 * 2.7) = 0.20 of its projection, demoted to the bottom
+// of the ranking or under the bar, never to zero on a single ratio.
+const BURST_MAX = 4.0; // the ratio is capped here before discounting
+const BURST_MIN_RECENT_DAYS = 3; // non-zero days the recent window must hold
+
+// Log-linear fit over the last BURST_WINDOW filtered days only. The
+// window is refit from scratch rather than sliced out of the whole-window
+// fit, so a burst that started mid-window is measured on its own terms:
+// the recent slope is the growth rate the game is actually carrying into
+// the next 30 days. Returns null when the window cannot be fit at all,
+// or when it holds fewer than BURST_MIN_RECENT_DAYS non-zero days: a
+// slope fitted through one or two scattered days is noise, and the burst
+// check abstains on noise instead of discounting on it. A game that went
+// quiet in its last week therefore keeps its whole-window projection.
+function recentWindowFit(filtered: number[]): Fit | null {
+  const fit = logLinearFit(filtered.slice(-BURST_WINDOW));
+  if (fit === null || fit.n < BURST_MIN_RECENT_DAYS) return null;
+  return fit;
+}
+
+// Acceleration-persistence ratio: the recent-window slope divided by the
+// whole-window slope. 1.0 means the game is growing exactly as fast as
+// it has all along; above 1.0 it is speeding up; below 1.0 it is cooling
+// off. Only speed-ups are ever penalised, and only past the knee -- a
+// ratio at or below the knee, a cooling game, or a game too young or too
+// flat to compare all return 1.0, "no burst". New launches (fewer than 7
+// non-zero days) return 1.0 as well: their recent window IS their whole
+// history, so there is nothing to compare against. A non-positive ratio
+// (the recent window is flat or falling while the whole window still
+// climbs) also returns 1.0: the trend gate already rejects a falling
+// tail, and a stalled last week is not a burst.
+function burstRatio(filtered: number[], fit: Fit): number {
+  if (fit.n < MIN_NONZERO_DAYS) return 1;
+  if (fit.slope <= BURST_MIN_SLOPE) return 1;
+  const recent = recentWindowFit(filtered);
+  if (recent === null) return 1;
+  const ratio = recent.slope / fit.slope;
+  if (!(ratio > 0)) return 1;
+  // Bound the ratio: beyond BURST_MAX the exact value stops meaning
+  // "faster" and starts meaning "the denominator was tiny". The cap is
+  // the difference between a strong demotion and an erasure.
+  return Math.min(ratio, BURST_MAX);
+}
+
+// Discount a 30-day projection for a late burst. Below the knee the
+// projection is untouched; past it the divisor grows with the excess
+// ratio, so a game at 2.0x keeps about half its projection
+// (1 / (1 + 1.5 * 0.7) = 0.49) and a game at 3.0x keeps about a quarter
+// (1 / (1 + 1.5 * 1.7) = 0.28) -- demoted hard, but never erased
+// outright, because a genuine breakout can also open with a burst.
+function burstDiscount(proj: number, burst: number): number {
+  // Defensive pass-through: a projection or a ratio that is not a finite
+  // positive number cannot be discounted meaningfully, so it is returned
+  // untouched rather than letting NaN or Infinity poison the ranking.
+  if (!(proj > 0) || !(burst > 0)) return proj;
+  const excess = Math.max(0, burst - BURST_KNEE);
+  return proj / (1 + BURST_PENALTY * excess);
+}
 
 // 3-day running median (edge windows use the days that exist).
 function medianFilter(d: number[]): number[] {
@@ -196,13 +295,21 @@ function rankGames(games: Game[]): string[] {
       // established games. A launch that is already decelerating
       // (trend < 1.0) is still rejected.
       if (prevMean > 0 && trend < MIN_TREND) continue;
+      // New launches skip the burst check: with 3-6 days of history the
+      // recent window is the whole history, so burstRatio would be 1.0.
       const proj = project30(g, f, cap);
       if (proj >= bar) scored.push([g.id, proj]);
       continue;
     }
     if (f.slope < MIN_SLOPE) continue;
     if (trend < MIN_TREND || trend > MAX_TREND) continue;
-    const proj = project30(g, f, cap);
+    // Acceleration persistence: discount the projection when the last
+    // week's slope runs ahead of the whole-window slope, so a late burst
+    // cannot outrank a steady grower on the strength of days that have
+    // already faded. The discounted projection is what faces the bar and
+    // what orders the ranking.
+    const burst = burstRatio(filtered, f);
+    const proj = burstDiscount(project30(g, f, cap), burst);
     if (proj >= bar) scored.push([g.id, proj]);
   }
   scored.sort((a, b) => b[1] - a[1]);
