@@ -67,6 +67,16 @@ const CAP_NORMAL = 1.12;
 const CAP_VIRAL = 1.22;
 const MAX_PICKS = 10;
 const ELIGIBLE_VISITS = 25000;
+// New launches (3-6 non-zero days): a launch may be picked only with
+// measurable early velocity AND staying power -- fitted slope >= 0.07/day,
+// favorites share >= 0.08 and average session >= 15 minutes. Launches
+// that are merely big on day 1, or that nobody favorites or plays long,
+// fade within days (the day-2 launches in the practice weeks). Dead weeks
+// never pick a new launch: nothing broke out in any dead practice week.
+const NL_MIN_N = 3;
+const NL_MIN_SLOPE = 0.07;
+const NL_MIN_FAV = 0.08;
+const NL_MIN_SESS = 15;
 
 // 3-day running median (edge windows use the days that exist).
 function medianFilter(d: number[]): number[] {
@@ -160,8 +170,23 @@ function rankGames(games: Game[]): string[] {
     if (!(g.visits < ELIGIBLE_VISITS)) continue;
     const filtered = medianFilter(g.daily_visits);
     const f = logLinearFit(filtered);
-    if (f === null || f.n < MIN_NONZERO_DAYS || f.slope < MIN_SLOPE) continue;
-    const trend = mean(filtered.slice(-3)) / Math.max(1, mean(filtered.slice(-6, -3)));
+    if (f === null) continue;
+    const prevMean = mean(filtered.slice(-6, -3));
+    const trend = mean(filtered.slice(-3)) / Math.max(1, prevMean);
+    if (f.n < MIN_NONZERO_DAYS) {
+      // New launch: 3-6 days of history. The trend gate only applies
+      // when the comparison window holds real days (prevMean > 0); for
+      // a 3-day-old game it is all pre-release zeros, so no trend exists.
+      if (drift < DEAD_DRIFT) continue;
+      if (f.n < NL_MIN_N || f.slope < NL_MIN_SLOPE) continue;
+      if (g.favorites / Math.max(1, g.visits) < NL_MIN_FAV) continue;
+      if (g.avg_session_min < NL_MIN_SESS) continue;
+      if (prevMean > 0 && (trend < MIN_TREND || trend > MAX_TREND)) continue;
+      const proj = project30(g, f, cap);
+      if (proj >= bar) scored.push([g.id, proj]);
+      continue;
+    }
+    if (f.slope < MIN_SLOPE) continue;
     if (trend < MIN_TREND || trend > MAX_TREND) continue;
     const proj = project30(g, f, cap);
     if (proj >= bar) scored.push([g.id, proj]);
